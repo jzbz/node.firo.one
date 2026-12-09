@@ -1,0 +1,754 @@
+#!/usr/bin/env bash
+#
+# Firo Node Installation Script
+# Installs and configures a Firo (firod) node as a hardened systemd service.
+#
+# Usage:
+#   curl -fsSL https://node.firo.one | sudo bash
+#
+# Minimal images (LXC/Docker) often ship without curl or sudo. As root:
+#   apt-get update && apt-get install -y curl   # then run the line above
+#   wget -qO- https://node.firo.one | bash      # or skip curl entirely
+# sudo is installed by the script itself when it is missing.
+#
+# Optional environment overrides:
+#   FIRO_VERSION=v0.14.18.2   Pin a specific release instead of "latest"
+#   FIRO_SKIP_REINSTALL=1     Skip the download and check when that version is already present
+#   FIRO_SKIP_GPG=1           Skip GPG signature verification (NOT recommended)
+#   FIRO_SKIP_SPACE_CHECK=1   Skip the free-disk-space preflight check
+#   GITHUB_TOKEN=...          Avoid GitHub API rate limits (60 req/hr unauthenticated)
+
+set -Eeuo pipefail
+
+# --- Configuration ---
+readonly FIRO_USER="firo"
+readonly FIRO_HOME="/var/lib/firo"
+readonly LOG_FILE="/var/log/firo_setup.log"
+readonly GH_REPO="firoorg/firo"
+readonly BIN_DIR="/usr/local/bin"
+# Total footprint the mainnet chain needs (including default txindex=1). Data
+# already in $FIRO_HOME counts toward it, so a synced node only has to keep
+# MIN_FREE_GB of headroom.
+readonly MIN_DISK_GB=40
+readonly MIN_FREE_GB=5
+# Firo Release signing key (reuben@firo.org, primary key fingerprint). The full
+# public key is embedded below and re-verified against this fingerprint at runtime.
+readonly FIRO_RELEASE_FPR="0186454D63E83D85EF91DE4E1290A1D0FA7EE109"
+
+# Populated at runtime.
+TMP_DIR=""
+GNUPGHOME=""
+TARBALL_PATH=""
+# Set to 1 when binaries or the systemd unit actually change, so no-op reruns
+# don't needlessly bounce a healthy node.
+NEEDS_RESTART=0
+# Set to 1 after the first `apt-get update`, so a second install pass in the
+# same run doesn't refresh the package lists again.
+APT_UPDATED=0
+# Extracted binaries waiting to be installed (filled by stage_binaries).
+STAGED_BINS=()
+# Set to 1 while this run has a previously running node stopped, so a failure
+# in that window can bring the node back up instead of leaving it offline.
+STOPPED_SERVICE=0
+
+firo_release_pubkey() {
+    # Firo Release signing key (reuben@firo.org), pinned in-script
+    # (fingerprint $FIRO_RELEASE_FPR). Authenticity is re-checked at runtime
+    # against FIRO_RELEASE_FPR after import.
+    cat <<'FIRO_PUBKEY_EOF'
+-----BEGIN PGP PUBLIC KEY BLOCK-----
+
+mDMEX7UxaxYJKwYBBAHaRw8BAQdAjb4i983N4ysLmcn6RyeTwctpB2EppSc7qJ6l
+yb0pezm0IXJldWJlbkBmaXJvLm9yZyA8cmV1YmVuQGZpcm8ub3JnPoiPBBAWCgAg
+BQJftTFrBgsJBwgDAgQVCAoCBBYCAQACGQECGwMCHgEAIQkQEpCh0Pp+4QkWIQQB
+hkVNY+g9he+R3k4SkKHQ+n7hCaMKAP9pYkzGWBNRZyvLnUVob9mV+1rOQfNM0T8p
+Pmj9rIl+fgEAw8ae8Suhotv9DawP90ehFNUNUwxKz4b2zJgzz5Y7ewO4OARftTFr
+EgorBgEEAZdVAQUBAQdAi86WcrR9ArfA48pJ6hFiPilSfYLd7vZJ4UgeN/I6kB4D
+AQgHiHgEGBYIAAkFAl+1MWsCGwwAIQkQEpCh0Pp+4QkWIQQBhkVNY+g9he+R3k4S
+kKHQ+n7hCdfMAP49okBRnhH7n4VLmfdygZUDJyfMSPG4CBC+wL2igQMqBAEAjnAf
+VjbDqrZ5bf6eBbSEblyyQBtKvlARiNUu1oNsogw=
+=PWmb
+-----END PGP PUBLIC KEY BLOCK-----
+FIRO_PUBKEY_EOF
+}
+
+
+# --- Functions ---
+log_message() {
+    echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" | tee -a "$LOG_FILE"
+}
+
+die() {
+    log_message "ERROR: $1"
+    exit 1
+}
+
+# Breadcrumbs for plain `set -e` failures that don't go through die().
+# (`set -E` above makes this trap fire inside functions too.)
+on_error() {
+    trap - ERR  # avoid any chance of recursion while logging
+    log_message "ERROR: '${3}' failed (exit ${1}) at line ${2}."
+}
+trap 'on_error "$?" "$LINENO" "$BASH_COMMAND"' ERR
+
+cleanup() {
+    local rc=$?
+    # Cleanup is best-effort: don't let a failing log write abort service
+    # recovery or secret/temp-file removal.
+    set +e
+    trap - ERR
+
+    rm -f "${BIN_DIR}/.firod.new" "${BIN_DIR}/.firo-cli.new" "${BIN_DIR}/.firo-tx.new" "${BIN_DIR}/.firo.sh.new" 2>/dev/null || true
+    # A failure after the node was stopped must not leave it offline. Each
+    # binary is replaced atomically, so whatever is on disk is startable.
+    if [ "$rc" -ne 0 ] && [ "$STOPPED_SERVICE" -eq 1 ]; then
+        log_message "Setup failed while firod was stopped; starting it again..." || true
+        if systemctl start firod.service >/dev/null 2>&1; then
+            log_message "firod service is running again." || true
+        else
+            log_message "Warning: could not restart firod. Inspect with: journalctl -u firod -e" || true
+        fi
+    fi
+    # Best-effort: shut down the throwaway gpg agent and wipe the temp dir.
+    if [ -n "${GNUPGHOME:-}" ] && [ -d "$GNUPGHOME" ]; then
+        gpgconf --homedir "$GNUPGHOME" --kill gpg-agent >/dev/null 2>&1 || true
+    fi
+    if [ -n "${TMP_DIR:-}" ] && [ -d "$TMP_DIR" ]; then
+        log_message "Cleaning up temporary directory: $TMP_DIR" || true
+        rm -rf "$TMP_DIR"
+    fi
+}
+trap cleanup EXIT
+
+require_root() {
+    if [ "$(id -u)" -ne 0 ]; then
+        echo "This script must be run as root: use 'sudo bash' or a root shell." >&2
+        exit 1
+    fi
+}
+
+require_systemd() {
+    if ! command -v systemctl >/dev/null 2>&1 || [ ! -d /run/systemd/system ]; then
+        die "This installer requires a systemd-based system."
+    fi
+}
+
+check_disk_space() {
+    if [ "${FIRO_SKIP_SPACE_CHECK:-0}" = "1" ]; then
+        log_message "Skipping disk space check (FIRO_SKIP_SPACE_CHECK=1)."
+        return 0
+    fi
+    local target avail_gb chain_gb need_gb
+    # Measure the filesystem the chain actually lives on: $FIRO_HOME once it
+    # exists (it may be its own mount), otherwise the parent it will go in.
+    if [ -d "$FIRO_HOME" ]; then
+        target="$FIRO_HOME"
+    else
+        target=$(dirname "$FIRO_HOME")
+    fi
+    avail_gb=$(df -Pk "$target" 2>/dev/null | awk 'NR==2 {print int($4/1024/1024)}') || true
+    if [ -z "${avail_gb:-}" ]; then
+        log_message "Warning: could not determine free space on ${target}; continuing."
+        return 0
+    fi
+
+    # A chain that is already on disk has paid for most of the footprint: an
+    # existing node needs room to keep growing, not room for a second copy.
+    chain_gb=0
+    if [ -d "$FIRO_HOME" ]; then
+        chain_gb=$(du -sxk "$FIRO_HOME" 2>/dev/null | awk '{print int($1/1024/1024)}') || true
+        [ -n "${chain_gb:-}" ] || chain_gb=0
+    fi
+
+    need_gb=$(( MIN_DISK_GB - chain_gb ))
+    if [ "$need_gb" -lt "$MIN_FREE_GB" ]; then
+        need_gb=$MIN_FREE_GB
+    fi
+
+    if [ "$avail_gb" -lt "$need_gb" ]; then
+        if [ "$chain_gb" -gt 0 ]; then
+            die "Only ${avail_gb} GB free on ${target}, and ${need_gb} GB is needed alongside the ${chain_gb} GB of chain data already there (mainnet needs ~${MIN_DISK_GB} GB total and keeps growing). Free up space, or set FIRO_SKIP_SPACE_CHECK=1 to proceed anyway."
+        fi
+        die "Only ${avail_gb} GB free on ${target}. The mainnet chain needs ~${MIN_DISK_GB} GB and keeps growing. Free up space, or set FIRO_SKIP_SPACE_CHECK=1 to proceed anyway."
+    fi
+
+    if [ "$chain_gb" -gt 0 ]; then
+        log_message "Disk space check passed (${avail_gb} GB free on ${target}, ${chain_gb} GB already used by existing chain data)."
+    else
+        log_message "Disk space check passed (${avail_gb} GB free on ${target})."
+    fi
+}
+
+# Map a required command to the package that provides it.
+pkg_for_cmd() {
+    case "$1" in
+        gpg) echo "gnupg" ;;
+        sha256sum | install) echo "coreutils" ;;
+        find) echo "findutils" ;;
+        *) echo "$1" ;;
+    esac
+}
+
+# Name of the system package manager, or non-zero if none is supported.
+pkg_manager() {
+    local m
+    for m in apt-get dnf yum pacman; do
+        if command -v "$m" >/dev/null 2>&1; then
+            echo "$m"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Install packages with the system package manager.
+install_pkgs() {
+    local mgr
+    mgr=$(pkg_manager) || return 1
+    case "$mgr" in
+        apt-get)
+            if [ "$APT_UPDATED" -eq 0 ]; then
+                DEBIAN_FRONTEND=noninteractive apt-get update -qq
+                APT_UPDATED=1
+            fi
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "$@"
+            ;;
+        dnf) dnf install -y "$@" ;;
+        yum) yum install -y "$@" ;;
+        # `-Sy <pkg>` risks a partial upgrade on Arch (installs against a newer
+        # DB without upgrading deps); a full sync+upgrade is the supported path.
+        pacman) pacman -Syu --needed --noconfirm "$@" ;;
+    esac
+}
+
+install_dependencies() {
+    log_message "Checking required dependencies..."
+    local required=(curl jq gpg tar sha256sum find install)
+    local missing_pkgs=()
+    local cmd pkg
+
+    for cmd in "${required[@]}"; do
+        if command -v "$cmd" >/dev/null 2>&1; then
+            log_message "'$cmd' is already installed."
+        else
+            log_message "'$cmd' is missing."
+            pkg=$(pkg_for_cmd "$cmd")
+            # Avoid duplicate package names (e.g. sha256sum + install -> coreutils).
+            [[ " ${missing_pkgs[*]-} " == *" $pkg "* ]] || missing_pkgs+=("$pkg")
+        fi
+    done
+
+    if [ ${#missing_pkgs[@]} -gt 0 ]; then
+        log_message "Installing missing packages: ${missing_pkgs[*]}"
+        pkg_manager >/dev/null \
+            || die "Could not detect a package manager. Please install: ${missing_pkgs[*]}"
+        # A failure from the manager itself is reported by the check below,
+        # which can name the tool that is actually still missing.
+        install_pkgs "${missing_pkgs[@]}" || true
+        for cmd in "${required[@]}"; do
+            command -v "$cmd" >/dev/null 2>&1 || die "Failed to install '$cmd'."
+        done
+        log_message "All dependencies installed successfully."
+    fi
+
+    # useradd/groupadd ship under different package names across distros, so
+    # they are checked rather than installed: better to name them here than to
+    # fail on them halfway through the install.
+    if ! group_exists "$FIRO_USER"; then
+        command -v groupadd >/dev/null 2>&1 \
+            || die "'groupadd' is missing. Install it (package 'passwd', 'shadow-utils' or 'shadow') and rerun."
+    fi
+    if ! id -u "$FIRO_USER" >/dev/null 2>&1; then
+        command -v useradd >/dev/null 2>&1 \
+            || die "'useradd' is missing. Install it (package 'passwd', 'shadow-utils' or 'shadow') and rerun."
+    fi
+
+    install_sudo_if_missing
+}
+
+# This script needs root, not sudo, and runs fine without it. Minimal
+# container images often ship without sudo while non-root admin hints (such as
+# firo.sh's unprivileged fallback) assume it, so install it best-effort when
+# absent -- and carry on if that does not work.
+install_sudo_if_missing() {
+    command -v sudo >/dev/null 2>&1 && return 0
+    log_message "'sudo' is missing; installing it for non-root administration."
+    if install_pkgs sudo >/dev/null 2>&1 && command -v sudo >/dev/null 2>&1; then
+        log_message "'sudo' installed."
+    else
+        log_message "Warning: could not install sudo; run administration commands as root instead."
+    fi
+}
+
+detect_arch() {
+    local machine
+    machine=$(uname -m)
+    case "$machine" in
+        x86_64) ARCH="linux64" ;;
+        aarch64 | arm64) ARCH="aarch64-linux-gnu" ;;
+        *) die "Unsupported architecture: $machine (supported: x86_64, aarch64)." ;;
+    esac
+    log_message "Detected architecture: $machine ($ARCH)"
+}
+
+# Wrapper around curl. Sends the GitHub token only to the API host: release
+# assets are public and redirect cross-host, where an Authorization header is
+# useless at best (modern curl strips it; old curl would leak it).
+# The header goes through a private file (`-H @file`, curl >= 7.55) rather
+# than the command line, where any local user could read it from the process
+# list; printf is a shell builtin, so the token never reaches an argv.
+gh_curl() {
+    local url="$1"; shift
+    # --speed-*: give up on a transfer that stalls (under 1 KB/s for 60s)
+    # instead of hanging forever; a merely slow one is left alone.
+    local -a opts=(-sSfL --proto '=https' --proto-redir '=https' --retry 3
+                   --connect-timeout 15 --speed-limit 1024 --speed-time 60)
+    if [ -n "${GITHUB_TOKEN:-}" ] && [[ "$url" == https://api.github.com/* ]]; then
+        local hdr="${TMP_DIR}/gh_auth_header"
+        ( umask 077; printf 'Authorization: Bearer %s\n' "$GITHUB_TOKEN" > "$hdr" )
+        opts+=(-H "@${hdr}")
+    fi
+    curl "${opts[@]}" "$@" "$url"
+}
+
+resolve_version() {
+    if [ -n "${FIRO_VERSION:-}" ]; then
+        VERSION="$FIRO_VERSION"
+        log_message "Using pinned version: $VERSION"
+    else
+        log_message "Fetching the latest Firo version..."
+        # `|| die` keeps a curl failure (e.g. a 403 rate limit) from tripping
+        # `set -e` before we can print a useful message; `jq -e` catches null.
+        VERSION=$(gh_curl "https://api.github.com/repos/${GH_REPO}/releases/latest" | jq -er '.tag_name') \
+            || die "Could not fetch the latest version tag from GitHub (rate limited? set GITHUB_TOKEN)."
+        log_message "Latest version is $VERSION"
+    fi
+
+    [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]] \
+        || die "Invalid version tag: '${VERSION}' (expected e.g. v0.14.18.2)."
+}
+
+# Returns 0 if the requested version is already installed.
+# firod --version prints e.g. "Firo Core Daemon version v0.14.18.2-420fdb81d",
+# so match the release version before the trailing git commit suffix.
+already_installed() {
+    [ -x "${BIN_DIR}/firod" ] || return 1
+    local current
+    current=$("${BIN_DIR}/firod" --version 2>/dev/null | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n1) || true
+    [ -n "$current" ] && [ "$current" = "$VERSION" ]
+}
+
+stop_service_if_running() {
+    if systemctl is-active --quiet firod.service 2>/dev/null; then
+        log_message "Stopping existing firod service to allow upgrade..."
+        STOPPED_SERVICE=1
+        systemctl stop firod.service
+        log_message "Service stopped."
+    fi
+    # Migrate cleanly off older firo.one installs that created firo.service
+    # pointing at /usr/local/bin/firod and /var/lib/firo.
+    if [ -f /etc/systemd/system/firo.service ] \
+        && grep -q '/usr/local/bin/firod' /etc/systemd/system/firo.service 2>/dev/null; then
+        if systemctl is-active --quiet firo.service 2>/dev/null; then
+            log_message "Stopping legacy firo.service before migrating to firod.service..."
+            systemctl stop firo.service
+        fi
+        if systemctl is-enabled --quiet firo.service 2>/dev/null; then
+            log_message "Disabling legacy firo.service..."
+            systemctl disable firo.service >/dev/null 2>&1 || true
+        fi
+    fi
+}
+
+download_and_verify() {
+    local ver="${VERSION#v}"
+    local tarball="firo-${ver}-${ARCH}.tar.gz"
+    local base="https://github.com/${GH_REPO}/releases/download/${VERSION}"
+    local manifest_file="${TMP_DIR}/SHA256SUMS"
+    local sums_source=""
+
+    log_message "Downloading $tarball..."
+    gh_curl "${base}/${tarball}" -o "${TMP_DIR}/${tarball}" \
+        || die "Failed to download binaries from ${base}/${tarball}"
+
+    log_message "Downloading SHA256SUMS..."
+    gh_curl "${base}/SHA256SUMS" -o "$manifest_file" \
+        || die "Failed to download SHA256SUMS. Refusing to install unverified binaries."
+
+    # --- Step 1: GPG signature on the clearsigned SHA256SUMS ---------------
+    if [ "${FIRO_SKIP_GPG:-0}" = "1" ]; then
+        log_message "WARNING: FIRO_SKIP_GPG=1 set; skipping signature verification."
+        sums_source="$manifest_file"
+    else
+        verify_manifest_signature "$manifest_file"
+        sums_source="${TMP_DIR}/SHA256SUMS.verified"
+    fi
+
+    # --- Step 2: SHA-256 of the tarball against the (now-trusted) manifest --
+    log_message "Verifying checksum..."
+    # Exact-match the filename field (sha256sum format: "<hash>  <name>" or
+    # "<hash> *<name>") on the verified plaintext only.
+    local sums
+    sums=$(tr -d '\r' < "$sums_source" | awk -v f="$tarball" 'NF == 2 && ($2 == f || $2 == ("*" f))')
+    [ -n "$sums" ] || die "Binary '$tarball' not listed in SHA256SUMS."
+    [ "$(grep -c . <<<"$sums")" -eq 1 ] || die "Ambiguous SHA256SUMS: multiple entries for '$tarball'."
+    ( cd "$TMP_DIR" && sha256sum -c --status - <<<"$sums" ) \
+        || die "Checksum verification failed. Aborting to protect system integrity."
+    log_message "Checksum verification passed."
+
+    TARBALL_PATH="${TMP_DIR}/${tarball}"
+}
+
+verify_manifest_signature() {
+    local manifest_file="$1"
+    local verified_out="${TMP_DIR}/SHA256SUMS.verified"
+
+    # Throwaway, locked-down keyring inside the temp dir.
+    GNUPGHOME="${TMP_DIR}/gnupg"
+    mkdir -p "$GNUPGHOME"
+    chmod 700 "$GNUPGHOME"
+
+    log_message "Importing embedded Firo Release signing key..."
+    firo_release_pubkey | gpg --homedir "$GNUPGHOME" --batch --import >/dev/null 2>&1 \
+        || die "Failed to import the embedded Firo Release key."
+
+    # Defense in depth: confirm the embedded key really is the pinned key.
+    local got_fpr
+    got_fpr=$(gpg --homedir "$GNUPGHOME" --batch --with-colons --fingerprint 2>/dev/null \
+              | awk -F: '/^fpr:/{print $10; exit}')
+    [ "$got_fpr" = "$FIRO_RELEASE_FPR" ] \
+        || die "Embedded key fingerprint mismatch (got ${got_fpr:-none})."
+
+    log_message "Verifying clearsigned SHA256SUMS..."
+    # Decrypt into a separate file so downstream checksum matching ONLY sees
+    # bytes actually covered by the signature (prevents unsigned-text injection).
+    # Buffer gpg's status output instead of piping into `grep -q`: under
+    # `pipefail`, grep exiting at the first match can SIGPIPE gpg (exit 141)
+    # and spuriously fail this check on a perfectly valid signature.
+    local status_out gpg_rc=0
+    rm -f "$verified_out"
+    status_out=$(gpg --homedir "$GNUPGHOME" --batch --status-fd 1 \
+        --output "$verified_out" --decrypt "$manifest_file" 2>/dev/null) || gpg_rc=$?
+
+    # Assert a clean gpg exit, extracted payload, and a non-expired, non-revoked
+    # signature chaining to the pinned *primary* key (last field of VALIDSIG).
+    if [ "$gpg_rc" -eq 0 ] \
+        && [ -s "$verified_out" ] \
+        && grep -Eq '^\[GNUPG:\] GOODSIG ' <<<"$status_out" \
+        && ! grep -Eq '^\[GNUPG:\] (EXPSIG|EXPKEYSIG|REVKEYSIG|BADSIG|ERRSIG) ' <<<"$status_out" \
+        && grep -Eq "^\[GNUPG:\] VALIDSIG [0-9A-F]{40} .* ${FIRO_RELEASE_FPR}\$" <<<"$status_out"; then
+        log_message "Signature verification passed (signed by reuben@firo.org)."
+    else
+        die "SHA256SUMS signature is INVALID or not from the pinned Firo key. Aborting."
+    fi
+}
+
+# Extract the archive and locate the binaries. Runs while any existing node is
+# still up, so a bad archive never costs it downtime.
+stage_binaries() {
+    local extract_dir="${TMP_DIR}/extract"
+    mkdir -p "$extract_dir"
+
+    log_message "Extracting binaries..."
+    # --no-same-owner/--no-same-permissions: as root, don't preserve archive UIDs or mode bits.
+    tar --no-same-owner --no-same-permissions -xzf "$TARBALL_PATH" -C "$extract_dir"
+
+    local found_firod=0 b path
+    for b in firod firo-cli firo-tx; do
+        path=$(find "$extract_dir" -type f -name "$b" -print -quit)
+        if [ -n "$path" ]; then
+            STAGED_BINS+=("$path")
+            [ "$b" = "firod" ] && found_firod=1
+        else
+            log_message "Note: '$b' not found in archive; skipping."
+        fi
+    done
+
+    [ "$found_firod" -eq 1 ] || die "firod binary not found after extraction."
+}
+
+# Returns 0 when every staged binary is byte-identical to the installed one.
+# Anything else, a missing cmp included, reads as changed and reinstalls.
+binaries_unchanged() {
+    local path
+    for path in "${STAGED_BINS[@]}"; do
+        cmp -s "$path" "${BIN_DIR}/${path##*/}" || return 1
+    done
+}
+
+install_binaries() {
+    log_message "Installing binaries to ${BIN_DIR}..."
+    local path b
+    for path in "${STAGED_BINS[@]}"; do
+        b="${path##*/}"
+        # Copy next to the destination, then rename over it: the rename is
+        # atomic, so a failed copy never leaves a missing or partial binary.
+        install -m 0755 "$path" "${BIN_DIR}/.${b}.new"
+        mv -f "${BIN_DIR}/.${b}.new" "${BIN_DIR}/${b}"
+        log_message "Installed ${b}."
+    done
+
+    [ -x "${BIN_DIR}/firod" ] || die "firod binary missing from ${BIN_DIR} after install."
+    NEEDS_RESTART=1
+    log_message "Binaries installed successfully."
+}
+
+group_exists() {
+    if command -v getent >/dev/null 2>&1; then
+        getent group "$1" >/dev/null 2>&1
+    else
+        grep -q "^${1}:" /etc/group 2>/dev/null
+    fi
+}
+
+setup_user_and_dirs() {
+    if ! group_exists "$FIRO_USER"; then
+        log_message "Creating system group '$FIRO_USER'..."
+        groupadd -r "$FIRO_USER"
+    fi
+
+    if ! id -u "$FIRO_USER" >/dev/null 2>&1; then
+        log_message "Creating system user '$FIRO_USER'..."
+        # -M: the data directory is created below, without /etc/skel in it.
+        useradd -r -g "$FIRO_USER" -M -d "$FIRO_HOME" -s /usr/sbin/nologin "$FIRO_USER"
+    else
+        log_message "User '$FIRO_USER' already exists."
+    fi
+
+    mkdir -p "$FIRO_HOME"
+    if [ ! -f "${FIRO_HOME}/firo.conf" ]; then
+        log_message "Writing initial ${FIRO_HOME}/firo.conf..."
+        cat > "${FIRO_HOME}/firo.conf" <<'EOF'
+listen=1
+server=1
+daemon=0
+EOF
+        chmod 600 "${FIRO_HOME}/firo.conf"
+    fi
+    chown -R "${FIRO_USER}:${FIRO_USER}" "$FIRO_HOME"
+    chmod 700 "$FIRO_HOME"
+    log_message "Data directory configured securely at $FIRO_HOME"
+}
+
+write_service() {
+    local unit="/etc/systemd/system/firod.service"
+    local staged="${TMP_DIR}/firod.service"
+
+    log_message "Rendering firod systemd unit..."
+    cat > "$staged" <<EOF
+[Unit]
+Description=Firo daemon (firod)
+Documentation=https://docs.firo.one
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Type=exec (vs simple) fails activation immediately if the binary can't be
+# executed, instead of reporting "active" and then flapping to failed.
+Type=exec
+User=$FIRO_USER
+Group=$FIRO_USER
+ExecStart=${BIN_DIR}/firod -datadir=$FIRO_HOME -conf=$FIRO_HOME/firo.conf -daemon=0 -printtoconsole
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=120
+LimitNOFILE=65536
+
+# --- Security hardening ---
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=$FIRO_HOME
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectClock=true
+ProtectControlGroups=true
+ProtectKernelLogs=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectHostname=true
+# /proc hardening (systemd >= 247; older versions log a warning and ignore).
+ProtectProc=invisible
+ProcSubset=pid
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+CapabilityBoundingSet=
+UMask=0077
+# firod is compiled C++ with no JIT and runs cleanly under W^X memory.
+# Remove the next line if the service fails to start on an unusual platform.
+MemoryDenyWriteExecute=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    # Only (re)install the unit when it actually changed, so a no-op rerun
+    # doesn't trigger a restart of a healthy node.
+    if [ -f "$unit" ] && cmp -s "$staged" "$unit"; then
+        log_message "Systemd unit is up to date."
+    else
+        install -m 0644 "$staged" "$unit"
+        NEEDS_RESTART=1
+        log_message "Systemd unit installed/updated."
+    fi
+}
+
+write_status_script() {
+    local staged="${TMP_DIR}/firo.sh"
+
+    log_message "Creating status script at ${BIN_DIR}/firo.sh..."
+    # Header and shell-quoted version line; the rest is literal (quoted heredoc).
+    printf '#!/usr/bin/env bash\nFIROD_VERSION=%q\n' "$VERSION" > "$staged"
+    cat >> "$staged" <<'EOF'
+set -euo pipefail
+
+cat <<'ART'
+
+    ███████╗██╗██████╗  ██████╗
+    ██╔════╝██║██╔══██╗██╔═══██╗
+    █████╗  ██║██████╔╝██║   ██║
+    ██╔══╝  ██║██╔══██╗██║   ██║
+    ██║     ██║██║  ██║╚██████╔╝
+    ╚═╝     ╚═╝╚═╝  ╚═╝ ╚═════╝
+ART
+
+printf '  f i r o d   n o d e   %s\n' "$FIROD_VERSION"
+echo "================================"
+echo ""
+
+# Reading a system unit's journal requires root or membership in
+# systemd-journal (or adm on Debian/Ubuntu). Check up front so unprivileged
+# users get the helpful error below instead of an empty/denied stream.
+can_read_journal() {
+    [ "$(id -u)" -eq 0 ] && return 0
+    id -nG 2>/dev/null | tr ' ' '\n' | grep -qx -e systemd-journal -e adm
+}
+
+if command -v journalctl >/dev/null 2>&1 && can_read_journal; then
+    echo "Monitoring firod service logs (Ctrl-C to exit)..."
+    echo ""
+    exec journalctl -u firod -f --no-pager
+fi
+
+LOG_FILE="/var/lib/firo/debug.log"
+if [ -r "$LOG_FILE" ]; then
+    exec tail -f "$LOG_FILE"
+fi
+
+echo "Error: insufficient permissions to read firod logs. Try:" >&2
+echo "  sudo journalctl -u firod -f" >&2
+echo "  sudo tail -f $LOG_FILE" >&2
+exit 1
+EOF
+    install -m 0755 "$staged" "${BIN_DIR}/.firo.sh.new"
+    mv -f "${BIN_DIR}/.firo.sh.new" "${BIN_DIR}/firo.sh"
+}
+
+start_service() {
+    log_message "Enabling firod service..."
+    systemctl daemon-reload
+    systemctl enable firod.service
+
+    if systemctl is-active --quiet firod.service && [ "$NEEDS_RESTART" -eq 0 ]; then
+        log_message "firod is already running and nothing changed; leaving it untouched."
+        return 0
+    fi
+
+    log_message "(Re)starting firod service..."
+    # From here a failure is reported below; cleanup need not start it again.
+    STOPPED_SERVICE=0
+    # An immediate failure is surfaced by the poll below with journal context.
+    systemctl restart firod.service || true
+
+    # Poll for up to ~15s rather than guessing with a fixed sleep.
+    local _
+    for _ in $(seq 1 15); do
+        if systemctl is-active --quiet firod.service; then
+            log_message "firod service started successfully."
+            return 0
+        fi
+        systemctl is-failed --quiet firod.service && break
+        sleep 1
+    done
+
+    log_message "firod service failed to start; recent journal entries follow:"
+    journalctl -u firod.service -n 25 --no-pager 2>/dev/null | tee -a "$LOG_FILE" >&2 || true
+    die "firod service failed to start. Inspect with: journalctl -u firod -e"
+}
+
+print_summary() {
+    log_message "Installation complete."
+    cat <<SUMMARY
+
+✅ Installation complete! Your Firo node (${VERSION}) is running.
+   - Check status:        systemctl status firod
+   - Live monitor:        firo.sh
+   - View logs:           journalctl -u firod -f
+   - CLI example:         sudo -u firo firo-cli -datadir=${FIRO_HOME} getblockchaininfo
+   - Installed binaries:  firod, firo-cli, firo-tx
+
+SUMMARY
+}
+
+# --- Main ---
+main() {
+    require_root
+    require_systemd
+
+    umask 022
+    touch "$LOG_FILE"
+    chmod 644 "$LOG_FILE"
+    log_message "Starting Firo node setup..."
+
+    # Created up front: also used to stage the systemd unit on rerun paths.
+    TMP_DIR=$(mktemp -d)
+    log_message "Using temporary directory: $TMP_DIR"
+
+    check_disk_space
+    install_dependencies
+    detect_arch
+    resolve_version
+
+    local have=0 swap=0
+    already_installed && have=1
+
+    # A rerun downloads and verifies by default, so the binaries on disk are
+    # always ones checked against the signed manifest. They are replaced, and
+    # the node bounced, only when they differ from that verified set.
+    if [ "$have" -eq 1 ] && [ "${FIRO_SKIP_REINSTALL:-0}" = "1" ]; then
+        log_message "firod ${VERSION} is already installed and FIRO_SKIP_REINSTALL=1 is set; ensuring service config only."
+    else
+        if [ "$have" -eq 1 ]; then
+            log_message "firod ${VERSION} is already installed; checking it against a fresh download. (FIRO_SKIP_REINSTALL=1 to skip this.)"
+        fi
+        download_and_verify
+        stage_binaries
+        if binaries_unchanged; then
+            log_message "Installed binaries match the verified ${VERSION} release; leaving them in place."
+        else
+            swap=1
+        fi
+    fi
+
+    # Everything above and the account setup run BEFORE any running node is
+    # stopped, so it is down only for the binary swap itself. A failure
+    # before the stop leaves it untouched; one after it restarts it (see
+    # cleanup).
+    setup_user_and_dirs
+    if [ "$swap" -eq 1 ]; then
+        stop_service_if_running
+        install_binaries
+    fi
+    write_service
+    write_status_script
+    start_service
+    print_summary
+}
+
+main "$@"
