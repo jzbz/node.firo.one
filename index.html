@@ -43,14 +43,18 @@ TARBALL_PATH=""
 # Set to 1 when binaries or the systemd unit actually change, so no-op reruns
 # don't needlessly bounce a healthy node.
 NEEDS_RESTART=0
-# Set to 1 after the first `apt-get update`, so a second install pass in the
-# same run doesn't refresh the package lists again.
+# Set to 1 after the first repo sync, so a second install pass in the same
+# run doesn't refresh the package lists again.
 APT_UPDATED=0
+PACMAN_UPDATED=0
 # Extracted binaries waiting to be installed (filled by stage_binaries).
 STAGED_BINS=()
 # Set to 1 while this run has a previously running node stopped, so a failure
 # in that window can bring the node back up instead of leaving it offline.
 STOPPED_SERVICE=0
+STOPPED_LEGACY_SERVICE=0
+# Populated when container restrictions force omitting systemd sandbox directives.
+SANDBOX_WARNING=""
 
 firo_release_pubkey() {
     # Firo Release signing key (reuben@firo.org), pinned in-script
@@ -93,21 +97,30 @@ on_error() {
 trap 'on_error "$?" "$LINENO" "$BASH_COMMAND"' ERR
 
 cleanup() {
-    local rc=$?
     # Cleanup is best-effort: don't let a failing log write abort service
     # recovery or secret/temp-file removal.
     set +e
     trap - ERR
 
     rm -f "${BIN_DIR}/.firod.new" "${BIN_DIR}/.firo-cli.new" "${BIN_DIR}/.firo-tx.new" "${BIN_DIR}/.firo.sh.new" 2>/dev/null || true
-    # A failure after the node was stopped must not leave it offline. Each
-    # binary is replaced atomically, so whatever is on disk is startable.
-    if [ "$rc" -ne 0 ] && [ "$STOPPED_SERVICE" -eq 1 ]; then
-        log_message "Setup failed while firod was stopped; starting it again..." || true
+    # A failure or signal after the node was stopped must not leave it offline.
+    # start_service clears STOPPED_SERVICE before restarting, so if it is still
+    # 1 here we aborted early (checking $? is unreliable on SIGINT/SIGTERM/SIGHUP).
+    if [ "$STOPPED_SERVICE" -eq 1 ]; then
+        log_message "Setup aborted while firod was stopped; starting it again..." || true
         if systemctl start firod.service >/dev/null 2>&1; then
             log_message "firod service is running again." || true
         else
             log_message "Warning: could not restart firod. Inspect with: journalctl -u firod -e" || true
+        fi
+    fi
+    if [ "$STOPPED_LEGACY_SERVICE" -eq 1 ]; then
+        log_message "Setup aborted while legacy firo.service was stopped; starting it again..." || true
+        systemctl stop firod.service >/dev/null 2>&1 || true
+        if systemctl start firo.service >/dev/null 2>&1; then
+            log_message "Legacy firo.service is running again." || true
+        else
+            log_message "Warning: could not restart legacy firo.service. Inspect with: journalctl -u firo -e" || true
         fi
     fi
     # Best-effort: shut down the throwaway gpg agent and wipe the temp dir.
@@ -157,7 +170,8 @@ check_disk_space() {
     # existing node needs room to keep growing, not room for a second copy.
     chain_gb=0
     if [ -d "$FIRO_HOME" ]; then
-        chain_gb=$(du -sxk "$FIRO_HOME" 2>/dev/null | awk '{print int($1/1024/1024)}') || true
+        # Trailing slash dereferences a symlinked $FIRO_HOME while -x keeps du on one filesystem.
+        chain_gb=$(du -sxk "${FIRO_HOME}/" 2>/dev/null | awk '{print int($1/1024/1024)}') || true
         [ -n "${chain_gb:-}" ] || chain_gb=0
     fi
 
@@ -209,7 +223,7 @@ install_pkgs() {
     case "$mgr" in
         apt-get)
             if [ "$APT_UPDATED" -eq 0 ]; then
-                DEBIAN_FRONTEND=noninteractive apt-get update -qq
+                DEBIAN_FRONTEND=noninteractive apt-get update -qq || return 1
                 APT_UPDATED=1
             fi
             DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "$@"
@@ -218,7 +232,14 @@ install_pkgs() {
         yum) yum install -y "$@" ;;
         # `-Sy <pkg>` risks a partial upgrade on Arch (installs against a newer
         # DB without upgrading deps); a full sync+upgrade is the supported path.
-        pacman) pacman -Syu --needed --noconfirm "$@" ;;
+        pacman)
+            if [ "$PACMAN_UPDATED" -eq 0 ]; then
+                pacman -Syu --needed --noconfirm "$@" || return 1
+                PACMAN_UPDATED=1
+            else
+                pacman -S --needed --noconfirm "$@"
+            fi
+            ;;
     esac
 }
 
@@ -305,6 +326,10 @@ gh_curl() {
     local -a opts=(-sSfL --proto '=https' --proto-redir '=https' --retry 3
                    --connect-timeout 15 --speed-limit 1024 --speed-time 60)
     if [ -n "${GITHUB_TOKEN:-}" ] && [[ "$url" == https://api.github.com/* ]]; then
+        if [[ "$GITHUB_TOKEN" == *$'\r'* || "$GITHUB_TOKEN" == *$'\n'* ]]; then
+            echo "ERROR: Invalid GITHUB_TOKEN: must not contain CR or LF characters." >&2
+            return 1
+        fi
         local hdr="${TMP_DIR}/gh_auth_header"
         ( umask 077; printf 'Authorization: Bearer %s\n' "$GITHUB_TOKEN" > "$hdr" )
         opts+=(-H "@${hdr}")
@@ -317,6 +342,9 @@ resolve_version() {
         VERSION="$FIRO_VERSION"
         log_message "Using pinned version: $VERSION"
     else
+        if [ -n "${GITHUB_TOKEN:-}" ] && [[ "$GITHUB_TOKEN" == *$'\r'* || "$GITHUB_TOKEN" == *$'\n'* ]]; then
+            die "Invalid GITHUB_TOKEN: must not contain CR or LF characters."
+        fi
         log_message "Fetching the latest Firo version..."
         # `|| die` keeps a curl failure (e.g. a 403 rate limit) from tripping
         # `set -e` before we can print a useful message; `jq -e` catches null.
@@ -331,12 +359,37 @@ resolve_version() {
 
 # Returns 0 if the requested version is already installed.
 # firod --version prints e.g. "Firo Core Daemon version v0.14.18.2-420fdb81d",
-# so match the release version before the trailing git commit suffix.
+# so match $VERSION followed by end-of-line, whitespace, or a trailing git
+# commit hash (handling prerelease pins like -rc1 without prefix collisions).
 already_installed() {
     [ -x "${BIN_DIR}/firod" ] || return 1
-    local current
-    current=$("${BIN_DIR}/firod" --version 2>/dev/null | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n1) || true
-    [ -n "$current" ] && [ "$current" = "$VERSION" ]
+    local out first_line escaped
+    out=$("${BIN_DIR}/firod" --version 2>/dev/null) || return 1
+    IFS= read -r first_line <<<"$out" || true
+    escaped=${VERSION//./\\.}
+    grep -Eq "(^|[[:space:]])${escaped}(-g?[0-9a-f]{7,}(-dirty)?)?([[:space:]]|\$)" <<<"$first_line"
+}
+
+has_legacy_firo_service() {
+    [ -f /etc/systemd/system/firo.service ] \
+        && grep -q '/usr/local/bin/firod' /etc/systemd/system/firo.service 2>/dev/null
+}
+
+# Migrate cleanly off older firo.one installs that created firo.service
+# pointing at /usr/local/bin/firod and /var/lib/firo.
+stop_legacy_service_if_running() {
+    if has_legacy_firo_service && systemctl is-active --quiet firo.service 2>/dev/null; then
+        log_message "Stopping legacy firo.service before migrating to firod.service..."
+        STOPPED_LEGACY_SERVICE=1
+        systemctl stop firo.service
+    fi
+}
+
+disable_legacy_service_if_present() {
+    if has_legacy_firo_service && systemctl is-enabled --quiet firo.service 2>/dev/null; then
+        log_message "Disabling legacy firo.service..."
+        systemctl disable firo.service >/dev/null 2>&1 || true
+    fi
 }
 
 stop_service_if_running() {
@@ -346,19 +399,7 @@ stop_service_if_running() {
         systemctl stop firod.service
         log_message "Service stopped."
     fi
-    # Migrate cleanly off older firo.one installs that created firo.service
-    # pointing at /usr/local/bin/firod and /var/lib/firo.
-    if [ -f /etc/systemd/system/firo.service ] \
-        && grep -q '/usr/local/bin/firod' /etc/systemd/system/firo.service 2>/dev/null; then
-        if systemctl is-active --quiet firo.service 2>/dev/null; then
-            log_message "Stopping legacy firo.service before migrating to firod.service..."
-            systemctl stop firo.service
-        fi
-        if systemctl is-enabled --quiet firo.service 2>/dev/null; then
-            log_message "Disabling legacy firo.service..."
-            systemctl disable firo.service >/dev/null 2>&1 || true
-        fi
-    fi
+    stop_legacy_service_if_running
 }
 
 download_and_verify() {
@@ -368,12 +409,10 @@ download_and_verify() {
     local manifest_file="${TMP_DIR}/SHA256SUMS"
     local sums_source=""
 
-    log_message "Downloading $tarball..."
-    gh_curl "${base}/${tarball}" -o "${TMP_DIR}/${tarball}" \
-        || die "Failed to download binaries from ${base}/${tarball}"
-
+    # Fetch and verify SHA256SUMS before downloading the tarball so missing,
+    # unsigned, or unsupported-architecture releases fail fast without filling TMP_DIR.
     log_message "Downloading SHA256SUMS..."
-    gh_curl "${base}/SHA256SUMS" -o "$manifest_file" \
+    gh_curl "${base}/SHA256SUMS" --max-filesize 1048576 -o "$manifest_file" \
         || die "Failed to download SHA256SUMS. Refusing to install unverified binaries."
 
     # --- Step 1: GPG signature on the clearsigned SHA256SUMS ---------------
@@ -385,14 +424,19 @@ download_and_verify() {
         sums_source="${TMP_DIR}/SHA256SUMS.verified"
     fi
 
-    # --- Step 2: SHA-256 of the tarball against the (now-trusted) manifest --
-    log_message "Verifying checksum..."
     # Exact-match the filename field (sha256sum format: "<hash>  <name>" or
     # "<hash> *<name>") on the verified plaintext only.
     local sums
     sums=$(tr -d '\r' < "$sums_source" | awk -v f="$tarball" 'NF == 2 && ($2 == f || $2 == ("*" f))')
     [ -n "$sums" ] || die "Binary '$tarball' not listed in SHA256SUMS."
     [ "$(grep -c . <<<"$sums")" -eq 1 ] || die "Ambiguous SHA256SUMS: multiple entries for '$tarball'."
+
+    # --- Step 2: Download tarball and verify SHA-256 against manifest ------
+    log_message "Downloading $tarball..."
+    gh_curl "${base}/${tarball}" -o "${TMP_DIR}/${tarball}" \
+        || die "Failed to download binaries from ${base}/${tarball}"
+
+    log_message "Verifying checksum..."
     ( cd "$TMP_DIR" && sha256sum -c --status - <<<"$sums" ) \
         || die "Checksum verification failed. Aborting to protect system integrity."
     log_message "Checksum verification passed."
@@ -480,11 +524,14 @@ binaries_unchanged() {
 install_binaries() {
     log_message "Installing binaries to ${BIN_DIR}..."
     local path b
+    # Stage every binary next to its destination before moving any into place,
+    # so a copy failure (e.g. ENOSPC) never leaves a mixed-version set.
     for path in "${STAGED_BINS[@]}"; do
         b="${path##*/}"
-        # Copy next to the destination, then rename over it: the rename is
-        # atomic, so a failed copy never leaves a missing or partial binary.
         install -m 0755 "$path" "${BIN_DIR}/.${b}.new"
+    done
+    for path in "${STAGED_BINS[@]}"; do
+        b="${path##*/}"
         mv -f "${BIN_DIR}/.${b}.new" "${BIN_DIR}/${b}"
         log_message "Installed ${b}."
     done
@@ -517,14 +564,20 @@ setup_user_and_dirs() {
     fi
 
     mkdir -p "$FIRO_HOME"
-    if [ ! -f "${FIRO_HOME}/firo.conf" ]; then
+    if [ -L "${FIRO_HOME}/firo.conf" ] && [ ! -e "${FIRO_HOME}/firo.conf" ]; then
+        die "Refusing to follow dangling symlink at ${FIRO_HOME}/firo.conf."
+    elif [ ! -e "${FIRO_HOME}/firo.conf" ] && [ ! -L "${FIRO_HOME}/firo.conf" ]; then
         log_message "Writing initial ${FIRO_HOME}/firo.conf..."
-        cat > "${FIRO_HOME}/firo.conf" <<'EOF'
+        # noclobber (O_CREAT|O_EXCL) refuses symlinks atomically; umask 077 sets 0600 on create.
+        (
+            set -C
+            umask 077
+            cat > "${FIRO_HOME}/firo.conf" <<'EOF'
 listen=1
 server=1
 daemon=0
 EOF
-        chmod 600 "${FIRO_HOME}/firo.conf"
+        )
     fi
     chown -R "${FIRO_USER}:${FIRO_USER}" "$FIRO_HOME"
     chmod 700 "$FIRO_HOME"
@@ -570,42 +623,69 @@ write_service() {
     local use_ns_sandbox=1
     local use_proc_sandbox=1
     local ctype=""
+    SANDBOX_WARNING=""
+
+    # Single source of truth for both container probing and unit rendering.
+    local -a ns_directives=(
+        ProtectSystem=strict
+        "ReadWritePaths=${FIRO_HOME}"
+        ProtectHome=true
+        PrivateTmp=true
+        PrivateDevices=true
+        ProtectClock=true
+        ProtectControlGroups=true
+        ProtectKernelLogs=true
+        ProtectKernelModules=true
+        ProtectKernelTunables=true
+        ProtectHostname=true
+    )
+    local -a proc_directives=(
+        ProtectProc=invisible
+        ProcSubset=pid
+    )
 
     if ctype=$(container_type); then
-        local sver
+        local sver prop
         sver=$(systemd_version)
         local -a ns_props=(
             -p "User=${FIRO_USER}"
             -p "Group=${FIRO_USER}"
             -p NoNewPrivileges=true
-            -p ProtectSystem=strict
-            -p "ReadWritePaths=${FIRO_HOME}"
-            -p ProtectHome=true
-            -p PrivateTmp=true
-            -p PrivateDevices=true
-            -p ProtectControlGroups=true
-            -p ProtectKernelModules=true
-            -p ProtectKernelTunables=true
         )
-        if [ "$sver" -ge 242 ]; then ns_props+=(-p ProtectHostname=true); fi
-        if [ "$sver" -ge 244 ]; then ns_props+=(-p ProtectKernelLogs=true); fi
-        if [ "$sver" -ge 245 ]; then ns_props+=(-p ProtectClock=true); fi
+        # Skip properties that older systemd-run versions reject as unknown;
+        # when sver is 0 (unparseable version), probe all directives before emitting.
+        for prop in "${ns_directives[@]}"; do
+            case "$prop" in
+                ProtectHostname=*)   [ "$sver" -ne 0 ] && [ "$sver" -lt 242 ] && continue ;;
+                ProtectKernelLogs=*) [ "$sver" -ne 0 ] && [ "$sver" -lt 244 ] && continue ;;
+                ProtectClock=*)      [ "$sver" -ne 0 ] && [ "$sver" -lt 245 ] && continue ;;
+            esac
+            ns_props+=(-p "$prop")
+        done
 
-        if [ "$sver" -ge 247 ]; then
-            if systemd_sandbox_works "${ns_props[@]}" -p ProtectProc=invisible -p ProcSubset=pid; then
+        local -a proc_props=()
+        for prop in "${proc_directives[@]}"; do
+            proc_props+=(-p "$prop")
+        done
+
+        if [ "$sver" -eq 0 ] || [ "$sver" -ge 247 ]; then
+            if systemd_sandbox_works "${ns_props[@]}" "${proc_props[@]}"; then
                 : # full hardening works inside this container
             elif systemd_sandbox_works "${ns_props[@]}"; then
                 use_proc_sandbox=0
-                log_message "Container (${ctype}) restricts private /proc mounts; omitting ProtectProc/ProcSubset."
+                SANDBOX_WARNING="Container (${ctype}) restricts private /proc mounts; ProtectProc/ProcSubset hardening was omitted."
+                log_message "$SANDBOX_WARNING"
             else
                 use_ns_sandbox=0
                 use_proc_sandbox=0
-                log_message "Container (${ctype}) restricts mount/namespace sandboxing; omitting mount/UTS/proc directives (enable LXC nesting for full hardening)."
+                SANDBOX_WARNING="Container (${ctype}) restricts mount/namespace sandboxing; mount/UTS/proc directives were omitted (enable LXC nesting and rerun for full hardening)."
+                log_message "$SANDBOX_WARNING"
             fi
         elif ! systemd_sandbox_works "${ns_props[@]}"; then
             use_ns_sandbox=0
             use_proc_sandbox=0
-            log_message "Container (${ctype}) restricts mount/namespace sandboxing; omitting mount/UTS/proc directives (enable LXC nesting for full hardening)."
+            SANDBOX_WARNING="Container (${ctype}) restricts mount/namespace sandboxing; mount/UTS/proc directives were omitted (enable LXC nesting and rerun for full hardening)."
+            log_message "$SANDBOX_WARNING"
         fi
     fi
 
@@ -634,25 +714,10 @@ LimitNOFILE=65536
 NoNewPrivileges=true
 EOF
         if [ "$use_ns_sandbox" -eq 1 ]; then
-            cat <<EOF
-ProtectSystem=strict
-ReadWritePaths=$FIRO_HOME
-ProtectHome=true
-PrivateTmp=true
-PrivateDevices=true
-ProtectClock=true
-ProtectControlGroups=true
-ProtectKernelLogs=true
-ProtectKernelModules=true
-ProtectKernelTunables=true
-ProtectHostname=true
-EOF
+            printf '%s\n' "${ns_directives[@]}"
             if [ "$use_proc_sandbox" -eq 1 ]; then
-                cat <<'EOF'
-# /proc hardening (systemd >= 247; older versions log a warning and ignore).
-ProtectProc=invisible
-ProcSubset=pid
-EOF
+                echo "# /proc hardening (systemd >= 247; older versions log a warning and ignore)."
+                printf '%s\n' "${proc_directives[@]}"
             else
                 cat <<'EOF'
 # /proc hardening omitted: container restricts private procfs mounts.
@@ -752,22 +817,31 @@ start_service() {
     systemctl enable firod.service
 
     if systemctl is-active --quiet firod.service && [ "$NEEDS_RESTART" -eq 0 ]; then
+        STOPPED_LEGACY_SERVICE=0
+        disable_legacy_service_if_present
         log_message "firod is already running and nothing changed; leaving it untouched."
         return 0
     fi
 
     log_message "(Re)starting firod service..."
-    # From here a failure is reported below; cleanup need not start it again.
+    # From here a failure is reported below; cleanup need not start firod again.
     STOPPED_SERVICE=0
     # An immediate failure is surfaced by the poll below with journal context.
     systemctl restart firod.service || true
 
-    # Poll for up to ~15s rather than guessing with a fixed sleep.
+    # Poll for up to ~15s rather than guessing with a fixed sleep. Under
+    # Type=exec, is-active turns true right after execve(), before firod parses
+    # firo.conf or locks the datadir; confirm it stays active briefly.
     local _
     for _ in $(seq 1 15); do
         if systemctl is-active --quiet firod.service; then
-            log_message "firod service started successfully."
-            return 0
+            sleep 2
+            if systemctl is-active --quiet firod.service; then
+                STOPPED_LEGACY_SERVICE=0
+                disable_legacy_service_if_present
+                log_message "firod service started successfully."
+                return 0
+            fi
         fi
         systemctl is-failed --quiet firod.service && break
         sleep 1
@@ -790,6 +864,9 @@ print_summary() {
    - Installed binaries:  firod, firo-cli, firo-tx
 
 SUMMARY
+    if [ -n "$SANDBOX_WARNING" ]; then
+        printf '⚠️  Note: %s\n\n' "$SANDBOX_WARNING"
+    fi
 }
 
 # --- Main ---
@@ -798,6 +875,10 @@ main() {
     require_systemd
 
     umask 022
+    if [ -L "$LOG_FILE" ]; then
+        echo "ERROR: Refusing to follow symlink at ${LOG_FILE}." >&2
+        exit 1
+    fi
     touch "$LOG_FILE"
     chmod 644 "$LOG_FILE"
     log_message "Starting Firo node setup..."
@@ -843,6 +924,9 @@ main() {
     fi
     write_service
     write_status_script
+    # Always stop any legacy firo.service before starting firod.service,
+    # including swap=0 / FIRO_SKIP_REINSTALL=1 reruns.
+    stop_legacy_service_if_running
     start_service
     print_summary
 }
